@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Non-Specific Binding in SPR — Nicoya</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    html, body { margin: 0; padding: 0; background: #fff; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useRef } = React;
+
+
+// Nicoya brand palette
+const C = {
+  darkBlue: "#212B38",
+  lightBlue: "#67CBDF",
+  yellow: "#E9C259",
+  lightGrey: "#D9D9D9",
+  darkGrey: "#3A3A3A",
+  white: "#FFFFFF",
+  // Derived
+  bg: "#FFFFFF",
+  surface: "#F7F9FA",
+  border: "#E2E8EC",
+  textPrimary: "#212B38",
+  textSecondary: "#5A6A7A",
+  textMuted: "#8A9AAA",
+  activeRed: "#D94F4F",   // sensor curve red (not brand, but standard in SPR figures)
+  correctedBlue: "#67CBDF",
+  referenceGrey: "#8A9AAA",
+};
+
+const NSB_LEVELS = [
+  {
+    id: "low",
+    label: "Low NSB",
+    threshold: "<10% of Active signal",
+    tag: "Ideal",
+    tagBg: "#E9F9EE",
+    tagColor: "#1A7A3A",
+    borderColor: "#67CBDF",
+    qualityPct: 95,
+    qualityColor: "#67CBDF",
+    activeAmp: 180,
+    activeAssoc: 2.8,
+    activeDissoc: 0.9,
+    refAmp: 12,
+    refAssoc: 2.2,
+    refDissoc: 0.7,
+    whatHappening:
+      "The reference channel captures a very small fraction of the active channel signal. After referencing, the corrected curve cleanly reveals the true binding kinetics of the analyte to the immobilized ligand.",
+    interpretation: "Kinetics are reliable. KD can be determined with confidence. No mitigation required.",
+    interpretationIcon: "✓",
+    interpretationStyle: { bg: "#F0FBF4", border: "#A8DFB8", color: "#1A7A3A" },
+    mitigations: null,
+  },
+  {
+    id: "high",
+    label: "High NSB",
+    threshold: ">10% of Active signal",
+    tag: "Caution",
+    tagBg: "#FFF8E6",
+    tagColor: "#9A6200",
+    borderColor: "#E9C259",
+    qualityPct: 42,
+    qualityColor: "#E9C259",
+    activeAmp: 160,
+    activeAssoc: 2.5,
+    activeDissoc: 0.85,
+    refAmp: 58,
+    refAssoc: 1.9,
+    refDissoc: 0.55,
+    whatHappening:
+      "Non-specific binding is significant — the reference sensor captures a notable portion of total signal. The corrected curve is flatter and may underestimate true affinity. Variable NSB between replicates can distort apparent on- and off-rates.",
+    interpretation: "Kinetic parameters may be distorted. NSB mitigation strategies should be applied.",
+    interpretationIcon: "⚠",
+    interpretationStyle: { bg: "#FFFBF0", border: "#F0D070", color: "#9A6200" },
+    mitigations: [
+      { cause: "Electrostatic", solutions: ["Increase salt concentration (up to 0.5 M)", "Adjust buffer pH", "Block with ethylene diamine instead of ethanolamine"] },
+      { cause: "Hydrophobic", solutions: ["Reduce salt concentration", "Change buffer type (HEPES vs PBS vs Tris)"] },
+      { cause: "Protein–protein", solutions: ["Include up to 1% BSA in running buffer"] },
+      { cause: "Blocking molecule", solutions: ["Immobilize BSA (1 mg/mL) or isotype control Ab (10 µg/mL) on reference sensor"] },
+    ],
+  },
+  {
+    id: "very-high",
+    label: "Very High NSB",
+    threshold: ">100% of Active signal",
+    tag: "Problematic",
+    tagBg: "#FEF0F0",
+    tagColor: "#B91C1C",
+    borderColor: "#D94F4F",
+    qualityPct: 5,
+    qualityColor: "#D94F4F",
+    activeAmp: 75,
+    activeAssoc: 2.0,
+    activeDissoc: 0.75,
+    refAmp: 195,
+    refAssoc: 2.9,
+    refDissoc: 1.05,
+    whatHappening:
+      "Non-specific binding dominates or exceeds specific binding. The reference signal is larger than the active signal, so the corrected curve goes negative — the analyte binds more to the reference surface than to the ligand. Kinetic analysis is invalid.",
+    interpretation: "Data is unreliable. Reference correction alone is insufficient. Surface chemistry must be redesigned.",
+    interpretationIcon: "✗",
+    interpretationStyle: { bg: "#FFF5F5", border: "#F5AAAA", color: "#B91C1C" },
+    mitigations: [
+      { cause: "Surface redesign", solutions: ["Immobilize a negative control of similar MW as ligand on reference (e.g. mutant inactive protein)", "Ensure reference and active surfaces have similar density"] },
+      { cause: "Capture experiments", solutions: ["Add negative control to R5 well to block capture molecule on reference sensor"] },
+      { cause: "His-tag analytes", solutions: ["Add 10 mM EDTA to running buffer"] },
+      { cause: "Nucleic acids", solutions: ["Add MgCl₂ (up to 0.1 M) or EDTA (up to 10 mM) depending on surface charge"] },
+    ],
+  },
+];
+
+// SVG layout constants — all curves are computed in "signal units" then mapped to pixels
+const PLOT = {
+  x0: 36,      // left edge of plot area
+  x1: 376,     // right edge
+  yTop: 10,    // top pixel (max signal)
+  yBase: 88,   // baseline pixel (zero signal)
+  // Derived
+  get width() { return this.x1 - this.x0; },
+  get height() { return this.yBase - this.yTop; },
+  // Convert a signal value (0–1 normalised) to a y pixel
+  toY(normSignal) { return this.yBase - normSignal * this.height; },
+};
+
+const PHASES = { baselineEnd: 0.12, assocEnd: 0.48, dissocEnd: 0.82 };
+
+// Returns raw signal (0-1 normalised) at position ti along the sensorgram.
+// Single continuous exponential from assocEnd onwards - no piecewise join, no kink.
+function rawSignal(ti, assoc, dissoc) {
+  if (ti < PHASES.baselineEnd) return 0;
+  if (ti < PHASES.assocEnd) {
+    const s = (ti - PHASES.baselineEnd) / (PHASES.assocEnd - PHASES.baselineEnd);
+    return 1 - Math.exp(-assoc * s);
+  }
+  const peak = 1 - Math.exp(-assoc);
+  const s = (ti - PHASES.assocEnd) / (1 - PHASES.assocEnd);
+  return peak * Math.exp(-dissoc * s * 4.5);
+}
+
+// Hook: returns pixel points for a curve.
+// maxSignalRU  — the global max RU for this chart (used to normalise so tallest curve fills plot)
+// ampFraction  — this curve's amplitude as a fraction of maxSignalRU
+function useSensorgram(ampFraction, assoc, dissoc, running, maxNorm = 1) {
+  const [pts, setPts] = useState([]);
+  const rafRef = useRef(null);
+  const t0Ref = useRef(null);
+
+  useEffect(() => {
+    if (!running) { setPts([]); t0Ref.current = null; return; }
+    const DURATION = 3000;
+    const STEPS = 220;
+
+    const tick = (ts) => {
+      if (!t0Ref.current) t0Ref.current = ts;
+      const progress = Math.min((ts - t0Ref.current) / DURATION, 1);
+      const n = Math.floor(progress * STEPS);
+      const newPts = [];
+      for (let i = 0; i <= n; i++) {
+        const ti = i / STEPS;
+        const x = PLOT.x0 + ti * PLOT.width;
+        // signal as fraction of this curve's own peak, then scaled by ampFraction/maxNorm
+        const normSignal = rawSignal(ti, assoc, dissoc) * ampFraction / maxNorm;
+        newPts.push({ x, y: PLOT.toY(normSignal) });
+      }
+      setPts(newPts);
+      if (progress < 1) rafRef.current = requestAnimationFrame(tick);
+    };
+    rafRef.current = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [running, ampFraction, assoc, dissoc, maxNorm]);
+
+  return pts;
+}
+
+function toPath(pts) {
+  if (pts.length < 2) return "";
+  return `M${pts[0].x},${pts[0].y} ` + pts.slice(1).map(p => `L${p.x},${p.y}`).join(" ");
+}
+
+function CurveLabel({ pts, label, color, tFrac = 0.52 }) {
+  if (pts.length < 10) return null;
+  const p = pts[Math.floor(pts.length * tFrac)];
+  // Keep label inside viewbox
+  const x = Math.min(p.x + 5, PLOT.x1 - 42);
+  const y = Math.max(p.y - 5, PLOT.yTop + 10);
+  return <text x={x} y={y} fill={color} fontSize="8.5" fontFamily="'DM Sans', sans-serif" fontWeight="600">{label}</text>;
+}
+
+// Shared phase x-positions and labels used by both chart types
+function phaseGeometry() {
+  const px = (frac) => PLOT.x0 + frac * PLOT.width;
+  const xs = [px(PHASES.baselineEnd), px(PHASES.assocEnd), px(PHASES.dissocEnd)];
+  const labels = ["Baseline", "Association", "Dissociation", "Recovery"];
+  const mids = [
+    (PLOT.x0 + xs[0]) / 2,
+    (xs[0] + xs[1]) / 2,
+    (xs[1] + xs[2]) / 2,
+    (xs[2] + PLOT.x1) / 2,
+  ];
+  return { xs, labels, mids };
+}
+
+// Raw-signal chart SVG: zero = yBase, signal goes upward
+function RawChartSVG({ viewH, children }) {
+  const { xs, labels, mids } = phaseGeometry();
+  return (
+    <svg viewBox={`0 0 412 ${viewH}`} style={{ width: "100%", display: "block" }}>
+      {[0.25, 0.5, 0.75].map(f => (
+        <line key={f} x1={PLOT.x0} y1={PLOT.toY(f)} x2={PLOT.x1} y2={PLOT.toY(f)} stroke={C.border} strokeWidth="0.7" />
+      ))}
+      {xs.map(x => (
+        <line key={x} x1={x} y1={PLOT.yTop} x2={x} y2={PLOT.yBase} stroke={C.lightGrey} strokeWidth="1" strokeDasharray="3,3" />
+      ))}
+      <line x1={PLOT.x0} y1={PLOT.yTop} x2={PLOT.x0} y2={PLOT.yBase} stroke={C.lightGrey} strokeWidth="1.2" />
+      <line x1={PLOT.x0} y1={PLOT.yBase} x2={PLOT.x1} y2={PLOT.yBase} stroke={C.lightGrey} strokeWidth="1.2" />
+      <text x={PLOT.x1 + 4} y={PLOT.yBase} fill={C.textMuted} fontSize="8" fontFamily="'DM Sans', sans-serif" dominantBaseline="middle">t</text>
+      <text x={10} y={(PLOT.yTop + PLOT.yBase) / 2} fill={C.textMuted} fontSize="8" fontFamily="'DM Sans', sans-serif" textAnchor="middle" transform={`rotate(-90,10,${(PLOT.yTop + PLOT.yBase) / 2})`}>RU</text>
+      {mids.map((mx, i) => (
+        <text key={i} x={mx} y={viewH - 3} fill={C.textMuted} fontSize="7" textAnchor="middle" fontFamily="'DM Sans', sans-serif">{labels[i]}</text>
+      ))}
+      {children}
+    </svg>
+  );
+}
+
+// Corrected chart SVG: zero line sits at yZero (passed in), curve can go above OR below
+function CorrChartSVG({ viewH, yZero, children }) {
+  const { xs, labels, mids } = phaseGeometry();
+  const yTop = PLOT.yTop;
+  const yBot = viewH - 12; // bottom of plot area (leaves room for phase labels)
+  return (
+    <svg viewBox={`0 0 412 ${viewH}`} style={{ width: "100%", display: "block" }}>
+      {/* Light background tint below zero to signal "negative territory" */}
+      <rect x={PLOT.x0} y={yZero} width={PLOT.width} height={yBot - yZero} fill="#FEF3F3" opacity="0.5" />
+      {/* Grid */}
+      {xs.map(x => (
+        <line key={x} x1={x} y1={yTop} x2={x} y2={yBot} stroke={C.lightGrey} strokeWidth="1" strokeDasharray="3,3" />
+      ))}
+      {/* Axes */}
+      <line x1={PLOT.x0} y1={yTop} x2={PLOT.x0} y2={yBot} stroke={C.lightGrey} strokeWidth="1.2" />
+      {/* Zero line — prominent, centred */}
+      <line x1={PLOT.x0} y1={yZero} x2={PLOT.x1} y2={yZero} stroke={C.darkGrey} strokeWidth="1.2" strokeDasharray="5,3" />
+      <text x={PLOT.x1 + 4} y={yZero} fill={C.textMuted} fontSize="8" fontFamily="'DM Mono', monospace" dominantBaseline="middle">0</text>
+      {/* Axis label */}
+      <text x={10} y={(yTop + yBot) / 2} fill={C.textMuted} fontSize="8" fontFamily="'DM Sans', sans-serif" textAnchor="middle" transform={`rotate(-90,10,${(yTop + yBot) / 2})`}>RU</text>
+      {/* Phase labels */}
+      {mids.map((mx, i) => (
+        <text key={i} x={mx} y={viewH - 3} fill={C.textMuted} fontSize="7" textAnchor="middle" fontFamily="'DM Sans', sans-serif">{labels[i]}</text>
+      ))}
+      {children}
+    </svg>
+  );
+}
+
+function Chart({ level, animate }) {
+  const STEPS = 220;
+  const maxAmp = Math.max(level.activeAmp, level.refAmp);
+
+  const activePts = useSensorgram(level.activeAmp / maxAmp, level.activeAssoc, level.activeDissoc, animate);
+  const refPts    = useSensorgram(level.refAmp    / maxAmp, level.refAssoc,    level.refDissoc,    animate);
+
+  // Pre-compute all corrected signal values to determine the axis range
+  const corrSignals = Array.from({ length: STEPS + 1 }, (_, i) => {
+    const ti = i / STEPS;
+    const a = rawSignal(ti, level.activeAssoc, level.activeDissoc) * (level.activeAmp / maxAmp);
+    const r = rawSignal(ti, level.refAssoc,    level.refDissoc)    * (level.refAmp    / maxAmp);
+    return a - r;
+  });
+  const corrMax = Math.max(...corrSignals, 0);
+  const corrMin = Math.min(...corrSignals, 0);
+  // Half-range: the larger of |max| and |min|, plus 15% headroom
+  const halfRange = Math.max(Math.abs(corrMax), Math.abs(corrMin), 0.05) * 1.15;
+
+  // For the corrected chart SVG: total height = headroom top + plot + headroom bottom + label strip
+  const CORR_PLOT_H = 78;  // pixels available for the full ±range
+  const CORR_LABEL_H = 12;
+  const CORR_TOTAL_H = CORR_PLOT_H + CORR_LABEL_H;
+  const corrYTop = 6;
+  const corrYBot = corrYTop + CORR_PLOT_H;
+  // Zero pixel = midpoint scaled to where 0 sits within [corrMin, corrMax]
+  // corrYZero = corrYTop + (corrMax / (corrMax - corrMin)) * CORR_PLOT_H
+  // But since halfRange is symmetric: corrYZero = corrYTop + CORR_PLOT_H/2  ... unless the curve is all positive
+  // Use true min/max so zero sits correctly even for all-positive curves
+  const totalRange = corrMax - corrMin;
+  const corrYZero = totalRange > 0
+    ? corrYTop + (corrMax / totalRange) * CORR_PLOT_H
+    : corrYTop + CORR_PLOT_H * 0.15; // all-positive: zero near top
+
+  // Map a corrected signal value → y pixel in the corrected chart
+  const corrToY = (val) => corrYZero - (val / (totalRange > 0 ? totalRange / 2 : halfRange)) * (CORR_PLOT_H / 2);
+
+  const corrPts = animate ? activePts.map((_, i) => {
+    const ti = i / STEPS;
+    const x = PLOT.x0 + ti * PLOT.width;
+    const a = rawSignal(ti, level.activeAssoc, level.activeDissoc) * (level.activeAmp / maxAmp);
+    const r = rawSignal(ti, level.refAssoc,    level.refDissoc)    * (level.refAmp    / maxAmp);
+    return { x, y: corrToY(a - r) };
+  }) : [];
+
+  // CurveLabel that respects the corrected chart's own bounds
+  const CorrLabel = ({ pts }) => {
+    if (pts.length < 10) return null;
+    const p = pts[Math.floor(pts.length * 0.45)];
+    const x = Math.min(p.x + 5, PLOT.x1 - 50);
+    const y = Math.max(Math.min(p.y - 5, corrYBot - 4), corrYTop + 10);
+    return <text x={x} y={y} fill={C.lightBlue} fontSize="8.5" fontFamily="'DM Sans', sans-serif" fontWeight="600">Corrected</text>;
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+      {/* Raw signal */}
+      <div>
+        <div style={{ fontSize: "10px", color: C.textMuted, fontWeight: 600, letterSpacing: "0.07em", textTransform: "uppercase", marginBottom: "3px" }}>Raw Signal</div>
+        <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: "8px", overflow: "hidden" }}>
+          <RawChartSVG viewH={105}>
+            {refPts.length > 1 && <path d={toPath(refPts)} fill="none" stroke={C.referenceGrey} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />}
+            <CurveLabel pts={refPts} label="Reference" color={C.referenceGrey} tFrac={0.55} />
+            {activePts.length > 1 && <path d={toPath(activePts)} fill="none" stroke={C.activeRed} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />}
+            <CurveLabel pts={activePts} label="Active" color={C.activeRed} tFrac={0.45} />
+          </RawChartSVG>
+        </div>
+      </div>
+      {/* Corrected */}
+      <div>
+        <div style={{ fontSize: "10px", color: C.textMuted, fontWeight: 600, letterSpacing: "0.07em", textTransform: "uppercase", marginBottom: "3px" }}>Corrected (Active − Reference)</div>
+        <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: "8px", overflow: "hidden" }}>
+          <CorrChartSVG viewH={CORR_TOTAL_H} yZero={corrYZero}>
+            {corrPts.length > 1 && <path d={toPath(corrPts)} fill="none" stroke={C.lightBlue} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />}
+            <CorrLabel pts={corrPts} />
+          </CorrChartSVG>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  const [active, setActive] = useState(0);
+  const [animating, setAnimating] = useState(false);
+  const [chartKey, setChartKey] = useState(0);
+  const level = NSB_LEVELS[active];
+
+  const handleAnimate = () => {
+    setAnimating(false);
+    setTimeout(() => { setChartKey(k => k + 1); setAnimating(true); }, 40);
+  };
+
+  const handleTab = (i) => {
+    setActive(i);
+    setAnimating(false);
+    setChartKey(k => k + 1);
+  };
+
+  return (
+    <div style={{ background: C.bg, fontFamily: "'DM Sans', sans-serif", color: C.textPrimary, padding: "24px", maxWidth: "900px", margin: "0 auto" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&family=DM+Mono:wght@400;500&display=swap');
+        * { box-sizing: border-box; }
+        .nsb-tab { cursor: pointer; transition: border-color 0.15s, background 0.15s; }
+        .nsb-tab:hover { background: #F0F7FA !important; }
+        .nsb-animate-btn { cursor: pointer; transition: background 0.15s, transform 0.1s; border: none; }
+        .nsb-animate-btn:hover { background: #4FBDCF !important; }
+        .nsb-animate-btn:active { transform: scale(0.97); }
+      `}</style>
+
+      {/* Header */}
+      <div style={{ marginBottom: "18px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "6px" }}>
+          <span style={{ fontSize: "11px", fontWeight: 600, letterSpacing: "0.1em", textTransform: "uppercase", color: C.lightBlue }}>Digital SPR</span>
+          <span style={{ width: "1px", height: "14px", background: C.lightGrey }} />
+          <span style={{ fontSize: "11px", color: C.textMuted, letterSpacing: "0.06em", textTransform: "uppercase" }}>Reference Guide</span>
+        </div>
+        <h2 style={{ fontSize: "22px", fontWeight: 600, color: C.darkBlue, margin: "0 0 6px", letterSpacing: "-0.01em" }}>
+          Non-Specific Binding in SPR
+        </h2>
+        <p style={{ fontSize: "13px", color: C.textSecondary, lineHeight: 1.6, margin: 0, maxWidth: "640px" }}>
+          NSB occurs when analyte molecules bind to non-target sites on the sensor surface, producing false-positive signals. Use double-referencing to isolate specific binding — but only if NSB is well-controlled.
+        </p>
+      </div>
+
+      {/* How referencing works */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "8px", marginBottom: "18px" }}>
+        {[
+          { label: "Active Sensor", color: C.activeRed, desc: "Specific binding + NSB to sensor surface" },
+          { label: "Reference Sensor", color: C.referenceGrey, desc: "NSB to sensor surface only (no ligand)" },
+          { label: "Corrected Signal", color: C.lightBlue, desc: "Active − Reference = specific binding only" },
+        ].map(item => (
+          <div key={item.label} style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: "8px", padding: "10px 12px", borderTop: `3px solid ${item.color}` }}>
+            <div style={{ fontSize: "11px", fontWeight: 600, color: item.color, marginBottom: "3px", fontFamily: "'DM Mono', monospace" }}>{item.label}</div>
+            <div style={{ fontSize: "12px", color: C.textSecondary, lineHeight: 1.5 }}>{item.desc}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Tabs */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "8px", marginBottom: "16px" }}>
+        {NSB_LEVELS.map((l, i) => (
+          <button
+            key={l.id}
+            className="nsb-tab"
+            onClick={() => handleTab(i)}
+            style={{
+              background: active === i ? C.white : C.surface,
+              border: `2px solid ${active === i ? l.borderColor : C.border}`,
+              borderRadius: "8px",
+              padding: "10px 14px",
+              textAlign: "left",
+              cursor: "pointer",
+              outline: "none",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "3px" }}>
+              <span style={{ fontSize: "13px", fontWeight: 600, color: C.darkBlue }}>{l.label}</span>
+              <span style={{ fontSize: "10px", fontWeight: 600, background: l.tagBg, color: l.tagColor, borderRadius: "4px", padding: "2px 7px" }}>{l.tag}</span>
+            </div>
+            <div style={{ fontSize: "11px", color: C.textMuted, fontFamily: "'DM Mono', monospace" }}>{l.threshold}</div>
+          </button>
+        ))}
+      </div>
+
+      {/* Main panel */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px", alignItems: "start" }}>
+
+        {/* Left: chart */}
+        <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+            <span style={{ fontSize: "12px", fontWeight: 600, color: C.textSecondary, letterSpacing: "0.04em" }}>Sensorgram</span>
+            <button
+              className="nsb-animate-btn"
+              onClick={handleAnimate}
+              style={{ background: C.lightBlue, color: C.white, borderRadius: "6px", padding: "5px 14px", fontSize: "12px", fontWeight: 600, letterSpacing: "0.03em" }}
+            >
+              ▶ Animate
+            </button>
+          </div>
+          <Chart key={`${level.id}-${chartKey}`} level={level} animate={animating} chartKey={chartKey} />
+
+          {/* Quality bar */}
+          <div style={{ marginTop: "10px", background: C.surface, border: `1px solid ${C.border}`, borderRadius: "8px", padding: "10px 14px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "6px" }}>
+              <span style={{ fontSize: "11px", color: C.textMuted, fontWeight: 600, letterSpacing: "0.06em", textTransform: "uppercase" }}>Data Reliability</span>
+              <span style={{ fontSize: "15px", fontWeight: 700, color: level.qualityColor, fontFamily: "'DM Mono', monospace" }}>{level.qualityPct}%</span>
+            </div>
+            <div style={{ height: "5px", background: C.border, borderRadius: "3px", overflow: "hidden" }}>
+              <div style={{ height: "100%", width: `${level.qualityPct}%`, background: level.qualityColor, borderRadius: "3px", transition: "width 0.5s ease" }} />
+            </div>
+          </div>
+        </div>
+
+        {/* Right: info */}
+        <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+
+          {/* What's happening */}
+          <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: "8px", padding: "12px 14px" }}>
+            <div style={{ fontSize: "10px", fontWeight: 600, color: C.textMuted, letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: "6px" }}>What's Happening</div>
+            <p style={{ fontSize: "12.5px", color: C.textSecondary, lineHeight: 1.65, margin: 0 }}>{level.whatHappening}</p>
+          </div>
+
+          {/* Interpretation */}
+          <div style={{ background: level.interpretationStyle.bg, border: `1px solid ${level.interpretationStyle.border}`, borderRadius: "8px", padding: "12px 14px" }}>
+            <div style={{ fontSize: "10px", fontWeight: 600, color: level.interpretationStyle.color, letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: "5px" }}>Interpretation</div>
+            <p style={{ fontSize: "12.5px", color: level.interpretationStyle.color, lineHeight: 1.6, margin: 0, fontWeight: 500 }}>
+              {level.interpretationIcon} {level.interpretation}
+            </p>
+          </div>
+
+          {/* Mitigations */}
+          {level.mitigations && (
+            <div style={{ background: C.surface, border: `1px solid ${C.border}`, borderRadius: "8px", padding: "12px 14px" }}>
+              <div style={{ fontSize: "10px", fontWeight: 600, color: C.textMuted, letterSpacing: "0.08em", textTransform: "uppercase", marginBottom: "8px" }}>Mitigation Strategies</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: "7px" }}>
+                {level.mitigations.map(m => (
+                  <div key={m.cause}>
+                    <div style={{ fontSize: "11px", fontWeight: 600, color: C.darkBlue, marginBottom: "2px" }}>{m.cause}</div>
+                    {m.solutions.map(s => (
+                      <div key={s} style={{ display: "flex", gap: "6px", alignItems: "flex-start", paddingLeft: "2px" }}>
+                        <span style={{ color: C.lightBlue, fontSize: "10px", marginTop: "3px", flexShrink: 0, fontWeight: 700 }}>→</span>
+                        <span style={{ fontSize: "11.5px", color: C.textSecondary, lineHeight: 1.5 }}>{s}</span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Footer formula */}
+      <div style={{ marginTop: "14px", background: C.darkBlue, borderRadius: "8px", padding: "11px 18px", display: "flex", alignItems: "center", gap: "16px", flexWrap: "wrap" }}>
+        <span style={{ fontSize: "10px", color: "#7A9AB8", fontWeight: 600, letterSpacing: "0.08em", textTransform: "uppercase", whiteSpace: "nowrap" }}>1:1 Referencing</span>
+        <span style={{ fontFamily: "'DM Mono', monospace", fontSize: "13px", color: C.lightBlue, whiteSpace: "nowrap" }}>
+          Corrected = Active − Reference
+        </span>
+        <span style={{ fontSize: "11.5px", color: "#8AAAC0", lineHeight: 1.5 }}>
+          Ideally the reference sensor signal should be less than 10% of the signal on the active sensor (Nicoya U0236).
+        </span>
+      </div>
+    </div>
+  );
+}
+
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
